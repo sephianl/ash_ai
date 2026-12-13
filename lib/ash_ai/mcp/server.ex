@@ -1259,6 +1259,7 @@ defmodule AshAi.Mcp.Server do
   defp listed_tools(opts) do
     opts
     |> Keyword.take([:otp_app, :tools, :actor, :context, :tenant, :actions, :dev_tool_domains])
+    |> Keyword.put(:filter_by_actor?, Keyword.get(opts, :list_tools_for_actor?, true))
     |> Keyword.update(
       :context,
       %{otp_app: opts[:otp_app]},
@@ -1757,7 +1758,7 @@ defmodule AshAi.Mcp.Server do
       end
 
     opts
-    |> Keyword.take([:otp_app, :tools, :actor, :context, :tenant, :actions])
+    |> Keyword.take([:otp_app, :tools, :actor, :context, :tenant, :actions, :filter_by_actor?])
     |> Keyword.update(
       :context,
       %{otp_app: opts[:otp_app]},
