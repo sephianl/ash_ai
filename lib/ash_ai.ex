@@ -449,6 +449,15 @@ defmodule AshAi do
           type: :any,
           doc: "The actor performing any actions."
         ],
+        filter_by_actor?: [
+          type: :boolean,
+          default: true,
+          doc: """
+          Whether to leave out the tools the actor may not call, by asking each action's policies
+          without running queries. Pass `false` to return every selected tool; calling one still
+          authorizes the actor.
+          """
+        ],
         tenant: [
           type: {:protocol, Ash.ToTenant},
           doc: "The tenant to use for the action."
@@ -872,7 +881,14 @@ defmodule AshAi do
       end
     end)
     |> ensure_unique_exposed_tool_names!()
-    |> Enum.filter(
+    |> callable_by_actor(opts)
+  end
+
+  defp callable_by_actor(tools, %{filter_by_actor?: false}), do: tools
+
+  defp callable_by_actor(tools, opts) do
+    Enum.filter(
+      tools,
       &can?(
         opts.actor,
         &1.domain,
