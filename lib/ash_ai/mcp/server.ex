@@ -1345,7 +1345,18 @@ defmodule AshAi.Mcp.Server do
         end
 
       nil ->
-        {:error, :tool_not_found}
+        not_callable(tool_name, opts)
+    end
+  end
+
+  # A tool the client was shown is refused as forbidden, not denied to exist:
+  # with `list_tools_for_actor?: false` the list is every configured tool, so the
+  # actor that calls may not be one that could
+  defp not_callable(tool_name, opts) do
+    if opts |> listed_tools() |> Enum.any?(&(to_string(&1.name) == tool_name)) do
+      {:ok, tool_error_result("Forbidden: the current actor may not call #{tool_name}")}
+    else
+      {:error, :tool_not_found}
     end
   end
 

@@ -4,7 +4,7 @@
 
 defmodule AshAi.Mcp.ListToolsForActorTest do
   use ExUnit.Case, async: true
-  import Plug.{Conn, Test}
+  import Plug.Test
 
   alias AshAi.Mcp.Router
   alias __MODULE__.{Domain, Secret}
@@ -52,23 +52,34 @@ defmodule AshAi.Mcp.ListToolsForActorTest do
     %{opts: [otp_app: otp_app, tools: [:list_secrets]]}
   end
 
-  test "tools/list leaves out a tool the actor may not call", %{opts: opts} do
+  test "tools/list leaves out a tool the actor may not call, and a call to it finds no such tool",
+       %{opts: opts} do
     assert listed(opts, %{role: :admin}) == ["list_secrets"]
     assert listed(opts, %{role: :guest}) == []
+
+    assert %{"error" => %{"message" => "Tool not found: list_secrets"}} =
+             call(opts, %{role: :guest}, "list_secrets")
   end
 
-  test "list_tools_for_actor?: false lists it anyway, and calling it is still refused", %{
-    opts: opts
-  } do
+  test "list_tools_for_actor?: false lists it anyway, and a call to it is refused as forbidden",
+       %{opts: opts} do
     opts = Keyword.put(opts, :list_tools_for_actor?, false)
 
     assert listed(opts, %{role: :guest}) == ["list_secrets"]
 
-    assert %{"error" => %{"message" => "Tool not found: list_secrets"}} =
-             rpc(opts, %{role: :guest}, "tools/call", %{
-               "name" => "list_secrets",
-               "arguments" => %{}
-             })
+    assert %{
+             "result" => %{
+               "isError" => true,
+               "content" => [%{"text" => "Forbidden: the current actor may not call list_secrets"}]
+             }
+           } = call(opts, %{role: :guest}, "list_secrets")
+
+    assert %{"error" => %{"message" => "Tool not found: list_nothing"}} =
+             call(opts, %{role: :guest}, "list_nothing")
+  end
+
+  defp call(opts, actor, tool) do
+    rpc(opts, actor, "tools/call", %{"name" => tool, "arguments" => %{}})
   end
 
   defp listed(opts, actor) do

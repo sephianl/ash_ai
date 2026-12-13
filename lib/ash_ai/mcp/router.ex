@@ -31,7 +31,9 @@ if Code.ensure_loaded?(Plug) do
     `tools/list` leaves out the tools the request's actor may not call. Pass
     `list_tools_for_actor?: false` to list every configured tool instead, for a
     server whose actor or tenant is chosen per call (by a tool, say), where the
-    actor that lists is not the one that calls. Calls are authorized either way.
+    actor that lists is not the one that calls. Calls are authorized either way:
+    calling a listed tool the actor may not call answers with a `Forbidden` tool
+    error rather than claiming the tool does not exist.
     """
 
     use Plug.Router, copy_opts_to_assign: :router_opts
