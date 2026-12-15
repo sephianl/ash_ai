@@ -48,6 +48,7 @@ defmodule AshAi do
       compact_field_list?: false,
       output_schema?: false,
       load_strict?: false,
+      max_page_bytes: nil,
       __spark_metadata__: nil
     ]
 

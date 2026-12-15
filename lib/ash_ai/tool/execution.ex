@@ -12,6 +12,7 @@ defmodule AshAi.Tool.Execution do
   alias AshAi.Tool.Errors
 
   @grouped_scan_limit 25_000
+  @default_max_page_bytes 60_000
 
   defmodule Context do
     @moduledoc """
@@ -27,6 +28,7 @@ defmodule AshAi.Tool.Execution do
       :filterable_fields,
       :sortable_fields,
       :aggregatable_fields,
+      :max_page_bytes,
       encode?: true,
       load_strict?: false
     ]
@@ -81,6 +83,7 @@ defmodule AshAi.Tool.Execution do
         filterable_fields: tool.filterable_fields,
         sortable_fields: tool.sortable_fields,
         aggregatable_fields: tool.aggregatable_fields,
+        max_page_bytes: max_page_bytes(tool),
         encode?: Keyword.get(run_opts, :encode?, true)
       }
 
@@ -717,27 +720,73 @@ defmodule AshAi.Tool.Execution do
 
   defp serialize_page(%Ash.Page.Offset{} = page, resource, ctx) do
     offset = page.offset || 0
+    {records, serialized, cut?} = fit_page(page.results, :head, resource, ctx)
+    more? = page.more? or cut?
 
     %{
-      "results" => serialize_results(page.results, resource, ctx),
+      "results" => serialized,
       "limit" => page.limit,
       "offset" => offset,
-      "has_more" => page.more?,
-      "next_offset" => if(page.more?, do: offset + page.limit)
+      "has_more" => more?,
+      "next_offset" => if(more?, do: offset + length(records))
     }
     |> put_count(page)
   end
 
   defp serialize_page(%Ash.Page.Keyset{} = page, resource, ctx) do
+    {records, serialized, cut?} = fit_page(page.results, kept_end(page), resource, ctx)
+
     %{
-      "results" => serialize_results(page.results, resource, ctx),
+      "results" => serialized,
       "limit" => page.limit,
-      "has_more" => page.more?,
-      "start_keyset" => keyset(List.first(page.results)),
-      "end_keyset" => keyset(List.last(page.results))
+      "has_more" => page.more? or cut?,
+      "start_keyset" => keyset(List.first(records)),
+      "end_keyset" => keyset(List.last(records))
     }
     |> put_count(page)
   end
+
+  # A page read backwards (`before`) ends at its cursor, so a page cut short keeps the records
+  # nearest the cursor: cutting them instead would skip them when the client pages on backwards.
+  defp kept_end(%Ash.Page.Keyset{before: before}) when not is_nil(before), do: :tail
+  defp kept_end(_page), do: :head
+
+  # The records of a page that fit `max_page_bytes` once encoded, at least one, with whether any
+  # were left out. A client reading a page past its own result limit gets nothing at all, while a
+  # page that ends early still hands it a cursor to the rest.
+  defp fit_page(records, kept_end, resource, ctx) do
+    serialized = serialize_results(records, resource, ctx)
+    pairs = Enum.zip(records, serialized)
+
+    kept =
+      case kept_end do
+        :head -> take_within(pairs, ctx.max_page_bytes)
+        :tail -> pairs |> Enum.reverse() |> take_within(ctx.max_page_bytes) |> Enum.reverse()
+      end
+
+    {Enum.map(kept, &elem(&1, 0)), Enum.map(kept, &elem(&1, 1)), length(kept) < length(pairs)}
+  end
+
+  defp take_within([], _max_bytes), do: []
+
+  defp take_within([first | rest], max_bytes) do
+    rest
+    |> Enum.reduce_while({[first], encoded_size(first)}, fn pair, {kept, bytes} ->
+      bytes = bytes + encoded_size(pair) + 1
+
+      if bytes > max_bytes, do: {:halt, {kept, bytes}}, else: {:cont, {[pair | kept], bytes}}
+    end)
+    |> elem(0)
+    |> Enum.reverse()
+  end
+
+  defp encoded_size({_record, serialized}),
+    do: serialized |> Jason.encode_to_iodata!() |> IO.iodata_length()
+
+  defp max_page_bytes(%AshAi.Tool{max_page_bytes: nil}),
+    do: Application.get_env(:ash_ai, :max_page_bytes, @default_max_page_bytes)
+
+  defp max_page_bytes(%AshAi.Tool{max_page_bytes: max_page_bytes}), do: max_page_bytes
 
   defp serialize_results(results, resource, ctx) do
     AshAi.Serializer.serialize_value(
