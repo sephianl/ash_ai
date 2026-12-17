@@ -226,6 +226,20 @@ defmodule AshAi.ToToolErrorTest do
     end
   end
 
+  describe "invalid pagination errors" do
+    for {module, field, message} <- [
+          {Ash.Error.Query.InvalidOffset, :offset, "invalid offset"},
+          {Ash.Error.Query.InvalidPage, :page, "invalid page options"},
+          {Ash.Error.Query.InvalidLimit, :limit, "invalid limit"}
+        ] do
+      test "formats an invalid #{field} without the submitted value" do
+        error = unquote(module).exception([{unquote(field), "bad-pagination-secret"}])
+
+        assert AshAi.ToToolError.to_tool_error(error) == unquote(message)
+      end
+    end
+  end
+
   describe "Ash.Error.Forbidden.Policy" do
     test "returns forbidden" do
       error =
@@ -319,14 +333,8 @@ defmodule AshAi.ToToolErrorTest do
   end
 
   describe "Ash.Error.Unknown.UnknownError" do
-    test "returns the error message" do
-      error = Ash.Error.Unknown.UnknownError.exception(error: "is invalid")
-      assert AshAi.ToToolError.to_tool_error(error) == "is invalid"
-    end
-
-    test "returns fallback when error is nil" do
-      error = Ash.Error.Unknown.UnknownError.exception([])
-      assert AshAi.ToToolError.to_tool_error(error) == "is invalid"
+    test "has no implementation, so its text never reaches the caller" do
+      refute AshAi.ToToolError.impl_for(Ash.Error.Unknown.UnknownError.exception(error: "x"))
     end
   end
 

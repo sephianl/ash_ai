@@ -29,6 +29,7 @@ defmodule AshAi.Tool.Execution do
       :sortable_fields,
       :aggregatable_fields,
       :max_page_bytes,
+      :action_parameters,
       encode?: true,
       load_strict?: false
     ]
@@ -53,6 +54,7 @@ defmodule AshAi.Tool.Execution do
           select: select,
           identity: identity,
           get_by: get_by,
+          read_action: read_action,
           arguments: tool_arguments
         } = tool,
         client_arguments,
@@ -84,6 +86,7 @@ defmodule AshAi.Tool.Execution do
         sortable_fields: tool.sortable_fields,
         aggregatable_fields: tool.aggregatable_fields,
         max_page_bytes: max_page_bytes(tool),
+        action_parameters: tool.action_parameters,
         encode?: Keyword.get(run_opts, :encode?, true)
       }
 
@@ -99,10 +102,10 @@ defmodule AshAi.Tool.Execution do
             run_create(resource, action, input, opts, exec_ctx)
 
           :update ->
-            run_update(resource, action, arguments, input, opts, identity, exec_ctx)
+            run_update(resource, action, arguments, input, opts, identity, read_action, exec_ctx)
 
           :destroy ->
-            run_destroy(resource, action, arguments, input, opts, identity, exec_ctx)
+            run_destroy(resource, action, arguments, input, opts, identity, read_action, exec_ctx)
 
           :action ->
             run_generic(resource, action, input, opts, exec_ctx)
@@ -138,6 +141,7 @@ defmodule AshAi.Tool.Execution do
          nil,
          ctx
        ) do
+    ensure_allowed_action_parameters!(ctx.action_parameters, action.pagination, arguments)
     ensure_allowed_fields!(ctx.filterable_fields, filter_fields(arguments["filter"]), "filter on")
 
     ensure_allowed_fields!(
@@ -153,7 +157,10 @@ defmodule AshAi.Tool.Execution do
   end
 
   defp run_read(resource, action, arguments, input, opts, nil, ctx) do
+    ensure_allowed_action_parameters!(ctx.action_parameters, action.pagination, arguments)
     ensure_allowed_fields!(ctx.filterable_fields, filter_fields(arguments["filter"]), "filter on")
+
+    sort = build_sort(arguments["sort"])
 
     ensure_allowed_fields!(
       sortable_field_names(resource, ctx),
@@ -161,7 +168,6 @@ defmodule AshAi.Tool.Execution do
       "sort on"
     )
 
-    sort = build_sort(arguments["sort"])
     limit = build_limit(arguments["limit"], action.pagination)
 
     query =
@@ -174,7 +180,12 @@ defmodule AshAi.Tool.Execution do
       |> Ash.Query.for_read(action.name, input, opts)
       |> reject_oversized_limit(arguments["limit"], action.pagination)
 
-    page_opts = build_page_opts(action.pagination, limit, arguments)
+    page_opts =
+      build_page_opts(
+        action.pagination,
+        query.limit || limit,
+        Map.put(arguments, "offset", query.offset)
+      )
 
     execute_read(query, action, arguments["result_type"] || "run_query", page_opts, ctx)
   end
@@ -194,17 +205,25 @@ defmodule AshAi.Tool.Execution do
     |> serialize_record(resource, ctx)
   end
 
+  defp build_sort(nil), do: ""
+
   defp build_sort(sort) when is_list(sort) do
-    sort
-    |> Enum.map_join(",", fn map ->
-      case map["direction"] || "asc" do
-        "asc" -> map["field"]
-        "desc" -> "-#{map["field"]}"
+    Enum.map_join(sort, ",", fn entry ->
+      with %{"field" => field} when is_binary(field) <- entry,
+           direction when direction in [nil, "asc", "desc"] <- Map.get(entry, "direction") do
+        if direction == "desc", do: "-#{field}", else: field
+      else
+        _ ->
+          throw(
+            {:tool_error,
+             "Parameter `sort` entries must include a `field` string and optional `direction` of `asc` or `desc`."}
+          )
       end
     end)
   end
 
-  defp build_sort(_), do: ""
+  defp build_sort(_sort),
+    do: throw({:tool_error, "Parameter `sort` must be a list of sort objects."})
 
   # A tool's `filterable_fields`, `sortable_fields` and `aggregatable_fields` narrow
   # what its schema offers; requests naming any other field are refused rather
@@ -223,6 +242,60 @@ defmodule AshAi.Tool.Execution do
           {:tool_error,
            "Cannot #{use} `#{field}`. Allowed fields: #{Enum.join(allowed_names, ", ")}"}
         )
+    end
+  end
+
+  defp ensure_allowed_action_parameters!(nil, _pagination, _arguments), do: :ok
+
+  defp ensure_allowed_action_parameters!(action_parameters, pagination, arguments) do
+    {allowed_result_types, allowed_params} =
+      AshAi.Tool.normalize_action_parameters(action_parameters)
+
+    # Paginated actions always expose their page controls (`pagination_properties/1`
+    # merges them after `Map.take`), so `:offset` stays allowed when offset
+    # pagination is enabled.
+    effective_allowed_params =
+      if match?(%Ash.Resource.Actions.Read.Pagination{offset?: true}, pagination) do
+        [:offset | allowed_params]
+      else
+        allowed_params
+      end
+
+    Enum.each([:filter, :sort, :limit, :offset], fn param ->
+      if param not in effective_allowed_params and not is_nil(arguments[Atom.to_string(param)]) do
+        throw({:tool_error, "Parameter `#{param}` is not allowed for this tool."})
+      end
+    end)
+
+    case arguments["result_type"] do
+      nil ->
+        :ok
+
+      "run_query" ->
+        :ok
+
+      "count" ->
+        allowed_result_type!(:count, allowed_result_types)
+
+      "exists" ->
+        allowed_result_type!(:exists, allowed_result_types)
+
+      %{"aggregate" => _} ->
+        allowed_result_type!(:aggregate, allowed_result_types)
+
+      _unrecognized ->
+        :ok
+    end
+  end
+
+  defp allowed_result_type!(type, allowed_result_types) do
+    if type in allowed_result_types do
+      :ok
+    else
+      throw(
+        {:tool_error,
+         "Cannot use result_type `#{type}`. Allowed result types: #{Enum.join(allowed_result_types, ", ")}"}
+      )
     end
   end
 
@@ -551,18 +624,28 @@ defmodule AshAi.Tool.Execution do
     Ash.Query.filter_input(query, normalize_condition(filter))
   end
 
-  defp apply_filter(query, input) do
-    Ash.Query.add_error(query, "Invalid filter condition: #{Jason.encode!(input)}")
+  defp apply_filter(_query, _input) do
+    throw({:tool_error, "Parameter `filter` must be a filter object or list of filter objects."})
   end
 
-  defp normalize_condition(%{"field" => field, "operator" => op, "value" => value}),
-    do: %{field => %{op => value}}
+  defp normalize_condition(%{"field" => field, "operator" => op, "value" => value} = condition)
+       when map_size(condition) == 3,
+       do: %{field => %{op => value}}
 
-  defp normalize_condition(%{"and" => conditions}) when is_list(conditions),
-    do: %{"and" => Enum.map(conditions, &normalize_condition/1)}
+  # Keep every key: sibling keys in one filter map are ANDed, so only the
+  # values of `and`, `or` and `not` are rewritten.
+  defp normalize_condition(condition) when is_map(condition) do
+    Map.new(condition, fn
+      {key, conditions} when key in ["and", "or"] and is_list(conditions) ->
+        {key, Enum.map(conditions, &normalize_condition/1)}
 
-  defp normalize_condition(%{"or" => conditions}) when is_list(conditions),
-    do: %{"or" => Enum.map(conditions, &normalize_condition/1)}
+      {"not", inner} ->
+        {"not", normalize_condition(inner)}
+
+      other ->
+        other
+    end)
+  end
 
   defp normalize_condition(other), do: other
 
@@ -574,13 +657,7 @@ defmodule AshAi.Tool.Execution do
   # counts automatically).
   defp execute_read(query, _action, "run_query", page_opts, ctx) when is_list(page_opts) do
     query
-    |> Ash.Query.unset([:limit, :offset])
-    |> Ash.Query.page(page_opts)
-    |> Ash.read(load: ctx.load, strict?: ctx.load_strict?)
-    |> case do
-      {:ok, %struct{} = page} when struct in [Ash.Page.Offset, Ash.Page.Keyset] -> page
-      {:error, error} -> raise Ash.Error.to_error_class(error)
-    end
+    |> read_page(page_opts, ctx)
     |> as_requested_page(page_opts)
     |> then(fn page ->
       page
@@ -642,23 +719,28 @@ defmodule AshAi.Tool.Execution do
     resource = query.resource
 
     if aggregate_kind not in ["min", "max", "sum", "avg", "count"] do
-      raise "invalid aggregate function"
+      throw(
+        {:tool_error,
+         "result_type.aggregate: must be one of \"min\", \"max\", \"sum\", \"avg\", or \"count\"."}
+      )
     end
 
-    if !aggregate["field"] do
-      raise "missing field argument"
+    field_name = aggregate["field"]
+
+    if !is_binary(field_name) or field_name == "" do
+      throw({:tool_error, "result_type.field: a field name is required for aggregates."})
     end
 
-    ensure_allowed_fields!(ctx.aggregatable_fields, [aggregate["field"]], "aggregate")
+    ensure_allowed_fields!(ctx.aggregatable_fields, [field_name], "aggregate")
 
-    field = Ash.Resource.Info.field(resource, aggregate["field"])
+    field = Ash.Resource.Info.field(resource, field_name)
 
     if !field || !field.public? do
-      raise "no such field"
+      throw({:tool_error, "result_type.field: no such field: #{field_name}"})
     end
 
     aggregate_kind = String.to_existing_atom(aggregate_kind)
-    {field_type, field_constraints} = lookup_field_type(resource, aggregate["field"])
+    {field_type, field_constraints} = lookup_field_type(resource, field_name)
 
     {:ok, aggregate_type, aggregate_constraints} =
       Ash.Query.Aggregate.kind_to_type(aggregate_kind, field_type, field_constraints)
@@ -700,6 +782,23 @@ defmodule AshAi.Tool.Execution do
   # paginates by keyset but wraps the result according to the global
   # `config :ash, :default_page_type` (offset unless configured). The tool asked
   # for keyset, so rebuild the page as one; the records already carry keysets.
+  defp read_page(query, page_opts, ctx) do
+    if page_opts[:limit] == 0,
+      do: %Ash.Page.Offset{results: [], limit: 0, offset: page_opts[:offset] || 0, more?: false},
+      else: run_page(query, page_opts, ctx)
+  end
+
+  defp run_page(query, page_opts, ctx) do
+    query
+    |> Ash.Query.unset([:limit, :offset])
+    |> Ash.Query.page(page_opts)
+    |> Ash.read(load: ctx.load, strict?: ctx.load_strict?)
+    |> case do
+      {:ok, %struct{} = page} when struct in [Ash.Page.Offset, Ash.Page.Keyset] -> page
+      {:error, error} -> raise Ash.Error.to_error_class(error)
+    end
+  end
+
   defp as_requested_page(%Ash.Page.Offset{} = page, page_opts) do
     if Keyword.has_key?(page_opts, :offset) do
       page
@@ -819,7 +918,7 @@ defmodule AshAi.Tool.Execution do
     |> serialize_record(resource, ctx)
   end
 
-  defp run_update(resource, action, arguments, input, opts, identity, ctx) do
+  defp run_update(resource, action, arguments, input, opts, identity, read_action, ctx) do
     filter = identity_filter(identity, resource, arguments)
 
     resource
@@ -831,6 +930,7 @@ defmodule AshAi.Tool.Execution do
       Keyword.merge(opts,
         return_errors?: true,
         notify?: true,
+        read_action: read_action,
         strategy: [:atomic, :stream, :atomic_batches],
         load: write_load(resource, ctx),
         allow_stream_with: :full_read,
@@ -847,7 +947,7 @@ defmodule AshAi.Tool.Execution do
     end
   end
 
-  defp run_destroy(resource, action, arguments, input, opts, identity, ctx) do
+  defp run_destroy(resource, action, arguments, input, opts, identity, read_action, ctx) do
     filter = identity_filter(identity, resource, arguments)
 
     resource
@@ -859,6 +959,7 @@ defmodule AshAi.Tool.Execution do
       Keyword.merge(opts,
         return_errors?: true,
         notify?: true,
+        read_action: read_action,
         load: write_load(resource, ctx),
         strategy: [:atomic, :stream, :atomic_batches],
         allow_stream_with: :full_read,

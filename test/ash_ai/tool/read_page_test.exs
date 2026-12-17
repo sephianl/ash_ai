@@ -3,9 +3,19 @@
 # SPDX-License-Identifier: MIT
 
 defmodule AshAi.Tool.ReadPageTest do
-  use ExUnit.Case, async: true
+  # Not async: a test here asserts nothing is logged, and captured logs include those of
+  # tests running alongside it.
+  use ExUnit.Case, async: false
+  import ExUnit.CaptureLog
 
-  alias __MODULE__.{BothResource, Domain, KeysetResource, OffsetResource, PlainResource}
+  alias __MODULE__.{
+    BothResource,
+    CappedResource,
+    Domain,
+    KeysetResource,
+    OffsetResource,
+    PlainResource
+  }
 
   defmodule PlainResource do
     use Ash.Resource, domain: Domain, data_layer: Ash.DataLayer.Ets
@@ -96,6 +106,36 @@ defmodule AshAi.Tool.ReadPageTest do
     end
   end
 
+  defmodule CappedResource do
+    use Ash.Resource, domain: Domain, data_layer: Ash.DataLayer.Ets
+
+    ets do
+      private? true
+    end
+
+    attributes do
+      uuid_v7_primary_key :id
+      attribute :name, :string, public?: true
+    end
+
+    actions do
+      defaults create: [:name]
+
+      read :read do
+        primary? true
+        pagination offset?: true, default_limit: 3, max_page_size: 3
+
+        prepare fn query, _context ->
+          offset = min(query.offset || 0, 2)
+
+          query
+          |> Ash.Query.offset(offset)
+          |> Ash.Query.limit(min(query.limit || 2, 2 - offset))
+        end
+      end
+    end
+  end
+
   defmodule Domain do
     use Ash.Domain, extensions: [AshAi]
 
@@ -104,6 +144,7 @@ defmodule AshAi.Tool.ReadPageTest do
       resource OffsetResource
       resource KeysetResource
       resource BothResource
+      resource CappedResource
     end
 
     tools do
@@ -111,13 +152,15 @@ defmodule AshAi.Tool.ReadPageTest do
       tool :read_offset, OffsetResource, :read
       tool :read_keyset, KeysetResource, :read
       tool :read_both, BothResource, :read
+      tool :read_capped, CappedResource, :read
 
       tool :read_both_restricted, BothResource, :read, action_parameters: [:filter, :limit]
+      tool :read_both_filter_only, BothResource, :read, action_parameters: [:filter]
       tool :read_plain_restricted, PlainResource, :read, action_parameters: [:filter, :limit]
     end
   end
 
-  @resources [PlainResource, OffsetResource, KeysetResource, BothResource]
+  @resources [PlainResource, OffsetResource, KeysetResource, BothResource, CappedResource]
   @sort [%{"field" => "name", "direction" => "asc"}]
 
   setup do
@@ -156,7 +199,79 @@ defmodule AshAi.Tool.ReadPageTest do
     end
   end
 
+  describe "malformed client parameters" do
+    test "rejects malformed sort, filter, offset, and cursors", %{
+      registry: %{"read_both" => read}
+    } do
+      secret = "bad-read-secret"
+
+      for arguments <- [
+            %{"sort" => [%{"field" => "name", "direction" => secret}]},
+            %{"sort" => [%{"field" => "name", "direction" => false}]},
+            %{"sort" => [%{"field" => [secret]}]},
+            %{"sort" => [secret]},
+            %{"sort" => secret},
+            %{"filter" => secret},
+            %{"offset" => secret},
+            %{"after" => [secret]},
+            %{"before" => [secret]}
+          ] do
+        assert {{:error, error}, log} = with_log(fn -> read.(arguments, context()) end)
+
+        refute error =~ "unexpected error occurred"
+        refute error =~ secret
+        refute log =~ secret
+      end
+    end
+  end
+
+  describe "malformed aggregate result types" do
+    test "return tool errors that say what is wrong", %{registry: %{"read_plain" => read}} do
+      for {aggregate, message} <- [
+            {%{"aggregate" => "median", "field" => "name"},
+             "result_type.aggregate: must be one of"},
+            {%{"aggregate" => 5, "field" => "name"}, "result_type.aggregate: must be one of"},
+            {%{"aggregate" => "max"}, "result_type.field: a field name is required"},
+            {%{"aggregate" => "max", "field" => ["name"]},
+             "result_type.field: a field name is required"},
+            {%{"aggregate" => "max", "field" => 5},
+             "result_type.field: a field name is required"},
+            {%{"aggregate" => "max", "field" => "nope"}, "result_type.field: no such field: nope"}
+          ] do
+        assert {{:error, error}, log} =
+                 with_log(fn -> read.(%{"result_type" => aggregate}, context()) end)
+
+        assert error =~ message
+        refute error =~ "unexpected error occurred"
+        assert log == ""
+      end
+    end
+  end
+
   describe "offset-paginated actions" do
+    test "page by the limit and offset the action's preparations set", %{registry: registry} do
+      {:ok, json, _page} =
+        registry["read_capped"].(%{"sort" => @sort, "limit" => 3, "offset" => 1}, context())
+
+      page = Jason.decode!(json)
+
+      assert Enum.map(page["results"], & &1["name"]) == ["b"]
+      assert page["limit"] == 1
+      assert page["offset"] == 1
+      assert page["next_offset"] == 2
+
+      {:ok, json, _page} =
+        registry["read_capped"].(%{"sort" => @sort, "offset" => 2}, context())
+
+      assert Jason.decode!(json) == %{
+               "results" => [],
+               "limit" => 0,
+               "offset" => 2,
+               "has_more" => false,
+               "next_offset" => nil
+             }
+    end
+
     test "return a page with the action's default_limit and a count when countable by default",
          %{registry: registry} do
       {:ok, json, %Ash.Page.Offset{} = page} =
@@ -339,6 +454,40 @@ defmodule AshAi.Tool.ReadPageTest do
 
       refute Map.has_key?(props, "offset")
       assert Map.has_key?(props, "limit")
+    end
+
+    test "action_parameters keeps offset and keyset cursors allowed while rejecting sort, limit, and disabled result types",
+         %{registry: registry} do
+      {:ok, json, %Ash.Page.Offset{}} =
+        registry["read_both_filter_only"].(
+          %{
+            "offset" => 1,
+            "filter" => %{"field" => "name", "operator" => "in", "value" => ["b", "c"]}
+          },
+          context()
+        )
+
+      assert length(Jason.decode!(json)["results"]) == 1
+
+      {:ok, first_json, %Ash.Page.Keyset{}} = registry["read_both_filter_only"].(%{}, context())
+      end_keyset = Jason.decode!(first_json)["end_keyset"]
+
+      {:ok, second_json, %Ash.Page.Keyset{}} =
+        registry["read_both_filter_only"].(%{"after" => end_keyset}, context())
+
+      assert length(Jason.decode!(second_json)["results"]) == 1
+
+      assert {:error, "Parameter `limit` is not allowed for this tool."} =
+               registry["read_both_filter_only"].(%{"limit" => 1}, context())
+
+      assert {:error, "Parameter `sort` is not allowed for this tool."} =
+               registry["read_both_filter_only"].(
+                 %{"sort" => [%{"field" => "name", "direction" => "asc"}]},
+                 context()
+               )
+
+      assert {:error, "Cannot use result_type `count`. Allowed result types: run_query"} =
+               registry["read_both_filter_only"].(%{"result_type" => "count"}, context())
     end
   end
 

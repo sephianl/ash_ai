@@ -240,6 +240,17 @@ This provides flexibility while maintaining control over data access:
 - Private data can still be included in responses when explicitly loaded
 - The `load` option serves dual purposes: loading relationships/calculations and making any loaded attributes visible (including private ones)
 
+### Custom Types in Tool Inputs
+
+A custom `Ash.Type` is described as `{}` in tool input schemas unless it implements
+`AshAi.Type`: `ai_json_schema/1` returns its JSON Schema given its constraints, and the
+optional `ai_json_schema_defs/1` returns named definitions (`%{"Name" => schema}`) that the
+schema references with `"$ref": "#/$defs/Name"`, which is how a recursive type refers to
+itself. Definitions from all of a tool's inputs are merged under the root `$defs`; two
+different definitions with the same name raise an error. Definitions are found through arrays,
+NewTypes, embedded resources and `Ash.Type.referenced_types/1`, so a custom type that wraps
+other types should implement `referenced_types/1`.
+
 ### Read Tool Results
 
 List-style read tools (no `get_by`) mirror `Ash.read/2`:
@@ -283,6 +294,8 @@ messages = [ReqLLM.Context.user("List my recent posts")]
     on_tool_end: fn %AshAi.ToolEndEvent{} = event -> IO.inspect(event.result) end
   )
 ```
+
+`on_tool_end` may return `{:replace, {:ok, content, raw} | {:error, message}}` or `{:reject, message}` to change what the model sees; any other return value leaves the result unchanged.
 
 Options to know:
 
@@ -408,6 +421,13 @@ The `prompt` option accepts:
 Other prompt action options: `extra_tools:`, `max_iterations:`, `verbose?: true` for tool
 loop debug logging, `req_llm:` to inject a fake module in tests, and `transform_flow:` to
 customize the `AshAi.Actions.Prompt.FlowState` before the request.
+
+When the result's shape depends on the input, return `:term` (or an unconstrained `:map`) and
+pass `response_schema:` a JSON Schema map or `fn input, context -> schema end`. The schema
+describes the result value only (it is wrapped in the `{"result": ...}` envelope for you), and
+the output comes back as decoded JSON with string keys. For any other return type, also pass
+`cast_response: fn response, input, context -> value end` to turn the decoded result into the
+return type; its output is still cast and constraint-checked against the return type.
 
 Tool loop failures are returned as action errors rather than raised.
 

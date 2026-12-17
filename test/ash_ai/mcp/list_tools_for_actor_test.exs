@@ -70,7 +70,9 @@ defmodule AshAi.Mcp.ListToolsForActorTest do
     assert %{
              "result" => %{
                "isError" => true,
-               "content" => [%{"text" => "Forbidden: the current actor may not call list_secrets"}]
+               "content" => [
+                 %{"text" => "Forbidden: the current actor may not call list_secrets"}
+               ]
              }
            } = call(opts, %{role: :guest}, "list_secrets")
 
