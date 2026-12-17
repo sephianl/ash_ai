@@ -1270,6 +1270,33 @@ defmodule AshAi.Mcp.Server do
   end
 
   defp tool_definition(%Tool{} = tool, opts) do
+    tool
+    |> base_tool_definition(opts)
+    |> transform_tool_definition(tool, opts)
+  end
+
+  defp transform_tool_definition(definition, tool, opts) do
+    case opts[:tool_definition_transformer] do
+      nil ->
+        definition
+
+      transformer when is_function(transformer, 3) ->
+        case transformer.(tool, definition, tool_context(opts)) do
+          %{} = transformed ->
+            transformed
+
+          other ->
+            raise ArgumentError,
+                  "tool_definition_transformer must return a map, got: #{inspect(other)}"
+        end
+
+      other ->
+        raise ArgumentError,
+              "tool_definition_transformer must be a three-arity function, got: #{inspect(other)}"
+    end
+  end
+
+  defp base_tool_definition(%Tool{} = tool, opts) do
     # MCP schemas are advisory (no grammar-constrained sampling), so the
     # OpenAI strict transformation defaults off here.
     result =
@@ -1328,24 +1355,42 @@ defmodule AshAi.Mcp.Server do
 
   # 2025-06-18 types `structuredContent` as an object; 2026-07-28 allows any
   # JSON value, so only that revision receives list results as structured content
+  # Each call runs in a `[:ash_ai, :mcp, :tool_call]` telemetry span (see
+  # `AshAi.Mcp.Router`), with the arguments as the client sent them, before
+  # `tool_argument_transformer`.
   defp execute_tool_call(params, session_id, opts, call_opts \\ []) do
     tool_name = params["name"]
     tool_args = params["arguments"] || %{}
+    tool = find_tool_by_name(tool_name, session_id, opts)
+    context = tool_context(opts)
 
-    case find_tool_by_name(tool_name, session_id, opts) do
-      %Tool{} = tool ->
-        context = tool_context(opts)
+    metadata = %{
+      tool_name: tool_name,
+      tool: tool,
+      arguments: tool_args,
+      request_meta: params["_meta"],
+      session_id: session_id,
+      actor: context[:actor],
+      tenant: context[:tenant],
+      context: context[:context]
+    }
 
-        case transform_tool_arguments(tool, tool_args, context, opts) do
-          {:ok, transformed_args} ->
-            execute_resolved_tool(tool, transformed_args, context, call_opts)
+    :telemetry.span([:ash_ai, :mcp, :tool_call], metadata, fn ->
+      result = run_tool_call(tool, tool_name, tool_args, context, opts, call_opts)
+      {result, Map.merge(metadata, tool_call_outcome(result))}
+    end)
+  end
 
-          {:error, error_text} ->
-            {:ok, tool_error_result(error_text)}
-        end
+  defp run_tool_call(nil, tool_name, _tool_args, _context, opts, _call_opts),
+    do: not_callable(tool_name, opts)
 
-      nil ->
-        not_callable(tool_name, opts)
+  defp run_tool_call(%Tool{} = tool, _tool_name, tool_args, context, opts, call_opts) do
+    case transform_tool_arguments(tool, tool_args, context, opts) do
+      {:ok, transformed_args} ->
+        execute_resolved_tool(tool, transformed_args, context, call_opts)
+
+      {:error, error_text} ->
+        {:ok, tool_error_result(error_text)}
     end
   end
 
@@ -1359,6 +1404,11 @@ defmodule AshAi.Mcp.Server do
       {:error, :tool_not_found}
     end
   end
+
+  defp tool_call_outcome({:ok, result}),
+    do: %{result: result, is_error: result["isError"] == true, error: nil}
+
+  defp tool_call_outcome({:error, error}), do: %{result: nil, is_error: true, error: error}
 
   defp transform_tool_arguments(tool, arguments, context, opts) do
     case opts[:tool_argument_transformer] do
@@ -1440,17 +1490,28 @@ defmodule AshAi.Mcp.Server do
 
   defp encode_tool_result(%{action: %{type: :action, returns: nil}}, result), do: {:ok, result}
 
+  # A string result is the text content itself. JSON-encoding it would hand the
+  # client a quoted literal with every newline escaped. A binary that isn't
+  # valid UTF-8 can't be text, so it still goes through `Jason.encode!/1`.
   defp encode_tool_result(_tool, result) do
-    {:ok, Jason.encode!(result)}
+    if text_result?(result) do
+      {:ok, to_string(result)}
+    else
+      {:ok, Jason.encode!(result)}
+    end
   rescue
     error -> {:error, AshAi.Tool.Errors.format(error)}
   end
 
+  defp text_result?(result) when is_binary(result), do: String.valid?(result)
+  defp text_result?(%Ash.CiString{} = result), do: String.valid?(to_string(result))
+  defp text_result?(_result), do: false
+
   # `is_map/1` also holds for structs such as DateTime, which Jason encodes as
   # a string, so the encoded text decides whether the result is an object or
-  # an array
+  # an array. A CiString is sent as plain text, which may itself start with "{".
   defp maybe_put_structured_content(result, structured_content, "{" <> _, _lists?)
-       when is_map(structured_content),
+       when is_map(structured_content) and not is_struct(structured_content, Ash.CiString),
        do: Map.put(result, "structuredContent", structured_content)
 
   defp maybe_put_structured_content(result, structured_content, "[" <> _, true)

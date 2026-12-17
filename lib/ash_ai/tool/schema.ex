@@ -71,28 +71,31 @@ defmodule AshAi.Tool.Schema do
         []
       end
 
-    attributes =
+    accepted_attributes =
       if action.type in [:action, :read] do
-        %{}
+        []
       else
         resource
         |> Ash.Resource.Info.attributes()
         |> Enum.filter(&(&1.name in action.accept && &1.writable?))
-        |> Map.new(fn attribute ->
-          value =
-            AshAi.OpenApi.resource_write_attribute_type(
-              attribute,
-              resource,
-              action.type
-            )
-
-          {attribute.name, value}
-        end)
       end
 
+    public_arguments = Enum.filter(action.arguments, & &1.public?)
+
+    attributes =
+      Map.new(accepted_attributes, fn attribute ->
+        value =
+          AshAi.OpenApi.resource_write_attribute_type(
+            attribute,
+            resource,
+            action.type
+          )
+
+        {attribute.name, value}
+      end)
+
     properties =
-      action.arguments
-      |> Enum.filter(& &1.public?)
+      public_arguments
       |> Enum.reduce(attributes, fn argument, attrs ->
         value = AshAi.OpenApi.resource_write_attribute_type(argument, resource, :create)
         Map.put(attrs, argument.name, value)
@@ -165,6 +168,17 @@ defmodule AshAi.Tool.Schema do
     end)
     |> Jason.encode!()
     |> Jason.decode!()
+    |> put_defs(
+      AshAi.OpenApi.json_schema_defs(
+        accepted_attributes ++
+          public_arguments ++
+          tool_arguments ++
+          get_by_fields ++
+          Enum.map(identity_keys, &Ash.Resource.Info.attribute(resource, &1)) ++
+          query_fields(resource, action, get_by_fields, opts),
+        resource
+      )
+    )
     |> then(fn schema ->
       if strict? do
         make_strict_schema(schema)
@@ -174,11 +188,32 @@ defmodule AshAi.Tool.Schema do
     end)
   end
 
-  # Recursively transforms a JSON schema to be OpenAI strict-mode compliant:
-  # - Every object gets `additionalProperties: false`
-  # - Every non-required property is made nullable
-  # - Unsupported validation keywords (like `minLength` and `maxLength`) are stripped
-  defp make_strict_schema(schema) when is_map(schema) do
+  defp put_defs(schema, defs) when defs == %{}, do: schema
+  defp put_defs(schema, defs), do: Map.put(schema, "$defs", defs)
+
+  # The fields a read tool's filter and sort take values of
+  defp query_fields(resource, %{type: :read}, [], opts) do
+    sort_arguments =
+      resource
+      |> AshAi.Tool.query_fields(:sortable_fields, opts[:sortable_fields])
+      |> Enum.flat_map(fn
+        %Ash.Resource.Calculation{arguments: arguments} -> arguments
+        _ -> []
+      end)
+
+    AshAi.Tool.query_fields(resource, :filterable_fields, opts[:filterable_fields]) ++
+      sort_arguments
+  end
+
+  defp query_fields(_resource, _action, _get_by_fields, _opts), do: []
+
+  @doc """
+  Transforms a string-keyed JSON schema to be OpenAI strict-mode compliant: every object gets
+  `additionalProperties: false` and lists all its properties as required, making the optional ones nullable, and
+  validation keywords strict mode rejects (`minLength`, `maxLength`) are dropped.
+  """
+  @spec make_strict_schema(term()) :: term()
+  def make_strict_schema(schema) when is_map(schema) do
     schema =
       schema
       |> Map.drop(["minLength", "maxLength", :minLength, :maxLength])
@@ -217,34 +252,46 @@ defmodule AshAi.Tool.Schema do
         items -> Map.put(s, "items", make_strict_schema(items))
       end
     end)
+    |> then(fn s ->
+      case s["$defs"] do
+        nil -> s
+        defs -> Map.put(s, "$defs", Map.new(defs, fn {k, v} -> {k, make_strict_schema(v)} end))
+      end
+    end)
   end
 
-  defp make_strict_schema(schema) when is_list(schema),
+  def make_strict_schema(schema) when is_list(schema),
     do: Enum.map(schema, &make_strict_schema/1)
 
-  defp make_strict_schema(schema), do: schema
+  def make_strict_schema(schema), do: schema
+
+  @annotation_keywords ~w(title description default examples deprecated readOnly writeOnly)
 
   # Makes a schema accept null, preferring the compact `"type": [..., "null"]`
-  # form over an `anyOf` wrapper. `enum` validates independently of `type`, so
-  # null is appended there too.
+  # form over an `anyOf` wrapper. An enum is wrapped instead: Anthropic's structured
+  # output refuses an enum whose `type` is a list, even with null among its values.
+  defp make_nullable(%{"enum" => enum} = schema) when is_list(enum) do
+    if nil in enum, do: schema, else: wrap_nullable(schema)
+  end
+
   defp make_nullable(%{"type" => type} = schema) when is_binary(type) or is_list(type) do
     types = List.wrap(type)
 
     if "null" in types do
       schema
     else
-      schema
-      |> Map.put("type", types ++ ["null"])
-      |> then(fn s ->
-        case s["enum"] do
-          enum when is_list(enum) -> Map.put(s, "enum", enum ++ [nil])
-          _ -> s
-        end
-      end)
+      Map.put(schema, "type", types ++ ["null"])
     end
   end
 
-  defp make_nullable(schema), do: %{"anyOf" => [%{"type" => "null"}, schema]}
+  defp make_nullable(schema), do: wrap_nullable(schema)
+
+  # Annotations stay on the wrapper so they still describe the property, rather
+  # than being buried in the non-null branch.
+  defp wrap_nullable(schema) do
+    {annotations, inner} = Map.split(schema, @annotation_keywords)
+    Map.put(annotations, "anyOf", [%{"type" => "null"}, inner])
+  end
 
   # Recursively removes `additionalProperties` from a schema map.
   defp strip_additional_properties(schema) when is_map(schema) do
@@ -258,26 +305,6 @@ defmodule AshAi.Tool.Schema do
   end
 
   defp strip_additional_properties(schema), do: schema
-
-  @all_result_types [:run_query, :count, :exists, :aggregate]
-
-  # `action_parameters` may contain a `result_type: [...]` entry restricting which
-  # result types are offered. `:run_query` is always included.
-  defp extract_result_types(nil), do: {@all_result_types, nil}
-
-  defp extract_result_types(action_parameters) do
-    case List.keyfind(action_parameters, :result_type, 0) do
-      {:result_type, types} ->
-        {Enum.uniq([:run_query | types]),
-         Enum.map(action_parameters, fn
-           {:result_type, _types} -> :result_type
-           other -> other
-         end)}
-
-      nil ->
-        {@all_result_types, action_parameters}
-    end
-  end
 
   defp add_action_specific_properties(properties, resource, action, action_parameters, opts)
 
@@ -298,7 +325,9 @@ defmodule AshAi.Tool.Schema do
 
       [] ->
         strict? = Keyword.get(opts, :strict?, true)
-        {allowed_result_types, action_parameters} = extract_result_types(action_parameters)
+
+        {allowed_result_types, action_parameters} =
+          AshAi.Tool.normalize_action_parameters(action_parameters)
 
         read_query_properties(
           properties,

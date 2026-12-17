@@ -107,6 +107,15 @@ defmodule AshAi.Actions.PromptTest do
     end
   end
 
+  defmodule FakeReqLLMWithDynamicSchema do
+    @moduledoc "Fake ReqLLM that captures the schema and answers with a fixed object"
+
+    def generate_object(_model, _context, schema, _opts \\ []) do
+      send(self(), {:dynamic_schema, schema})
+      {:ok, %{object: %{"result" => %{"title" => "Hello", "tags" => ["a"]}}}}
+    end
+  end
+
   defmodule FakeReqLLMWithoutObject do
     @moduledoc "Fake ReqLLM that returns no structured output, as on a refusal"
 
@@ -196,6 +205,41 @@ defmodule AshAi.Actions.PromptTest do
     def generate_object(model, context, _schema, opts \\ []) do
       send(self(), {:prompt_generate_object_with_opts_called, model, context, opts})
       {:ok, %{object: %{"result" => "tool_loop_result"}}}
+    end
+  end
+
+  defmodule FakeReqLLMSchemaInLoop do
+    @moduledoc "Fake ReqLLM that calls a tool, then answers with the result as its last message"
+
+    def stream_text(model, messages, opts \\ []) do
+      send(self(), {:schema_in_loop_stream_called, opts})
+      count = Process.get({__MODULE__, :call_count}, 0)
+      Process.put({__MODULE__, :call_count}, count + 1)
+
+      chunk =
+        if count == 0,
+          do:
+            ReqLLM.StreamChunk.tool_call("prompt_extra_tool", %{"message" => "look"}, %{
+              id: "call_look",
+              index: 0
+            }),
+          else: ReqLLM.StreamChunk.text(~s({"result":"from the loop"}))
+
+      finish = if count == 0, do: :tool_calls, else: :stop
+
+      {:ok,
+       %ReqLLM.StreamResponse{
+         stream: [chunk, ReqLLM.StreamChunk.meta(%{finish_reason: finish})],
+         metadata_handle: AshAi.Test.StreamHelpers.metadata_handle(),
+         cancel: fn -> :ok end,
+         model: model,
+         context: ReqLLM.Context.new(messages)
+       }}
+    end
+
+    def generate_object(_model, _context, _schema, _opts \\ []) do
+      send(self(), :schema_in_loop_generate_object_called)
+      {:ok, %{object: %{"result" => "from generate_object"}}}
     end
   end
 
@@ -332,6 +376,84 @@ defmodule AshAi.Actions.PromptTest do
             )
       end
 
+      action :analyze_with_schema_in_loop, :string do
+        description("Test asking for the result's format on every loop request")
+        argument(:text, :string, allow_nil?: false)
+
+        run prompt("anthropic:claude-sonnet-4-5",
+              prompt: "Use the extra tool for: <%= @input.arguments.text %>",
+              tools: [],
+              schema_in_loop: true,
+              req_llm: FakeReqLLMSchemaInLoop,
+              transform_flow: fn flow_state, _context ->
+                %{
+                  flow_state
+                  | extra_tools:
+                      flow_state.extra_tools ++ [AshAi.Actions.PromptTest.prompt_extra_tool()]
+                }
+              end
+            )
+      end
+
+      action :analyze_schema_in_loop_prose, :string do
+        description("Test schema_in_loop when the loop ends in prose")
+        argument(:text, :string, allow_nil?: false)
+
+        run prompt("anthropic:claude-sonnet-4-5",
+              prompt: "Use the extra tool for: <%= @input.arguments.text %>",
+              tools: [],
+              schema_in_loop: true,
+              req_llm: FakeReqLLMToolLoopWithOptsCapture,
+              transform_flow: fn flow_state, _context ->
+                %{
+                  flow_state
+                  | extra_tools:
+                      flow_state.extra_tools ++ [AshAi.Actions.PromptTest.prompt_extra_tool()]
+                }
+              end
+            )
+      end
+
+      action :analyze_schema_in_loop_openai, :string do
+        description("Test schema_in_loop on a provider it doesn't support yet")
+        argument(:text, :string, allow_nil?: false)
+
+        run prompt("openai:gpt-4o",
+              prompt: "Use the extra tool for: <%= @input.arguments.text %>",
+              tools: [],
+              schema_in_loop: true,
+              req_llm: FakeReqLLMToolLoopWithOptsCapture,
+              transform_flow: fn flow_state, _context ->
+                %{
+                  flow_state
+                  | extra_tools:
+                      flow_state.extra_tools ++ [AshAi.Actions.PromptTest.prompt_extra_tool()]
+                }
+              end
+            )
+      end
+
+      action :analyze_with_denied_tool, :string do
+        description("Test refusing a tool call with approve_tool_call")
+        argument(:text, :string, allow_nil?: false)
+
+        run prompt("openai:gpt-4o",
+              prompt: "Use the extra tool for: <%= @input.arguments.text %>",
+              tools: [],
+              req_llm: FakeReqLLMToolLoopWithOptsCapture,
+              approve_tool_call: fn %{name: "prompt_extra_tool"}, _context ->
+                {:deny, "Not for this action."}
+              end,
+              transform_flow: fn flow_state, _context ->
+                %{
+                  flow_state
+                  | extra_tools:
+                      flow_state.extra_tools ++ [AshAi.Actions.PromptTest.prompt_extra_tool()]
+                }
+              end
+            )
+      end
+
       action :analyze_with_anthropic_tool_loop, :string do
         description("Test a tool loop followed by structured output on Anthropic")
         argument(:text, :string, allow_nil?: false)
@@ -452,6 +574,137 @@ defmodule AshAi.Actions.PromptTest do
         run prompt("openai:gpt-4o",
               prompt: "Return a map for: <%= @input.arguments.text %>",
               req_llm: FakeReqLLMWithMapSchema
+            )
+      end
+
+      action :extract_term, :term do
+        argument(:fields, {:array, :string}, allow_nil?: false)
+
+        run prompt("openai:gpt-4o",
+              prompt: "Extract",
+              req_llm: FakeReqLLMWithDynamicSchema,
+              response_schema: fn input, _context ->
+                %{
+                  type: :object,
+                  properties: Map.new(input.arguments.fields, &{&1, %{type: :string}}),
+                  required: input.arguments.fields
+                }
+              end
+            )
+      end
+
+      action :extract_map_static, :map do
+        allow_nil? true
+
+        run prompt("openai:gpt-4o",
+              prompt: "Extract",
+              req_llm: FakeReqLLMWithDynamicSchema,
+              response_schema: %{
+                "type" => "object",
+                "properties" => %{"title" => %{"type" => "string"}}
+              }
+            )
+      end
+
+      action :extract_wrapped_term, AshAi.Actions.Result do
+        constraints of: :term
+
+        run prompt("openai:gpt-4o",
+              prompt: "Extract",
+              req_llm: FakeReqLLMWithDynamicSchema,
+              response_schema: fn _input -> {:ok, %{"type" => "object"}} end
+            )
+      end
+
+      action :extract_schema_error, :term do
+        run prompt("openai:gpt-4o",
+              prompt: "Extract",
+              req_llm: FakeReqLLMWithDynamicSchema,
+              response_schema: fn _input, _context -> {:error, "no schema for you"} end
+            )
+      end
+
+      action :extract_invalid_schema, :term do
+        run prompt("openai:gpt-4o",
+              prompt: "Extract",
+              req_llm: FakeReqLLMWithDynamicSchema,
+              response_schema: fn _input, _context -> "not a schema" end
+            )
+      end
+
+      action :extract_string_with_schema, :string do
+        run prompt("openai:gpt-4o",
+              prompt: "Extract",
+              req_llm: FakeReqLLMWithDynamicSchema,
+              response_schema: %{"type" => "string"}
+            )
+      end
+
+      action :extract_constrained_map_with_schema, :map do
+        constraints fields: [title: [type: :string]]
+
+        run prompt("openai:gpt-4o",
+              prompt: "Extract",
+              req_llm: FakeReqLLMWithDynamicSchema,
+              response_schema: %{"type" => "object"}
+            )
+      end
+
+      action :extract_string_with_cast, :string do
+        run prompt("openai:gpt-4o",
+              prompt: "Extract",
+              req_llm: FakeReqLLMWithDynamicSchema,
+              response_schema: %{"type" => "object"},
+              cast_response: fn response -> response["title"] end
+            )
+      end
+
+      action :extract_constrained_map_with_cast, :map do
+        argument(:prefix, :string, allow_nil?: false)
+
+        constraints fields: [
+                      title: [type: :string, allow_nil?: false],
+                      tag_count: [type: :integer, allow_nil?: false]
+                    ]
+
+        run prompt("openai:gpt-4o",
+              prompt: "Extract",
+              req_llm: FakeReqLLMWithDynamicSchema,
+              response_schema: fn _input, _context -> %{"type" => "object"} end,
+              cast_response: fn response, input, _context ->
+                {:ok,
+                 %{
+                   "title" => input.arguments.prefix <> response["title"],
+                   "tag_count" => length(response["tags"])
+                 }}
+              end
+            )
+      end
+
+      action :extract_cast_error, :string do
+        run prompt("openai:gpt-4o",
+              prompt: "Extract",
+              req_llm: FakeReqLLMWithDynamicSchema,
+              response_schema: %{"type" => "object"},
+              cast_response: fn _response, _input -> {:error, "could not cast"} end
+            )
+      end
+
+      action :extract_cast_wrong_type, :integer do
+        run prompt("openai:gpt-4o",
+              prompt: "Extract",
+              req_llm: FakeReqLLMWithDynamicSchema,
+              response_schema: %{"type" => "object"},
+              cast_response: fn response -> response["title"] end
+            )
+      end
+
+      action :extract_without_return_with_schema do
+        run prompt("openai:gpt-4o",
+              prompt: "Extract",
+              req_llm: FakeReqLLMWithDynamicSchema,
+              response_schema: %{"type" => "object"},
+              cast_response: fn _ -> nil end
             )
       end
 
@@ -620,6 +873,65 @@ defmodule AshAi.Actions.PromptTest do
         assert [%{role: :assistant}, %{role: :user} = request] = Enum.take(context.messages, -2)
         assert content_contains?(request.content, "final answer in the required format")
       end
+    end
+
+    test "schema_in_loop asks for the result's format on every loop request, and takes its last message" do
+      Process.delete({FakeReqLLMSchemaInLoop, :call_count})
+
+      assert "from the loop" ==
+               TestResource
+               |> Ash.ActionInput.for_action(:analyze_with_schema_in_loop, %{text: "hello"})
+               |> Ash.run_action!()
+
+      for _request <- 1..2 do
+        assert_receive {:schema_in_loop_stream_called, opts}
+
+        assert %{format: %{type: "json_schema", schema: %{"properties" => %{"result" => _}}}} =
+                 opts[:provider_options][:output_config]
+      end
+
+      refute_received :schema_in_loop_generate_object_called
+    end
+
+    test "schema_in_loop asks for the result as usual when the loop's last message isn't it" do
+      Process.delete({FakeReqLLMToolLoopWithOptsCapture, :call_count})
+
+      assert "tool_loop_result" ==
+               TestResource
+               |> Ash.ActionInput.for_action(:analyze_schema_in_loop_prose, %{text: "hello"})
+               |> Ash.run_action!()
+
+      assert_receive {:prompt_generate_object_with_opts_called, _model, _context, _opts}
+    end
+
+    test "schema_in_loop leaves other providers' loops alone" do
+      Process.delete({FakeReqLLMToolLoopWithOptsCapture, :call_count})
+
+      assert "tool_loop_result" ==
+               TestResource
+               |> Ash.ActionInput.for_action(:analyze_schema_in_loop_openai, %{text: "hello"})
+               |> Ash.run_action!()
+
+      assert_receive {:prompt_tool_loop_stream_called, _model, _messages, opts}
+      refute opts[:provider_options][:output_config]
+      assert_receive {:prompt_generate_object_with_opts_called, _model, _context, _opts}
+    end
+
+    test "approve_tool_call refuses a call, which the model sees, and the loop goes on" do
+      Process.delete({FakeReqLLMToolLoopWithOptsCapture, :call_count})
+
+      assert "tool_loop_result" ==
+               TestResource
+               |> Ash.ActionInput.for_action(:analyze_with_denied_tool, %{text: "hello"})
+               |> Ash.run_action!()
+
+      refute_received {:prompt_extra_tool_called, _}
+      assert_receive {:prompt_generate_object_with_opts_called, _model, context, _opts}
+
+      assert Enum.any?(context.messages, fn message ->
+               message.role == :tool and
+                 content_contains?(message.content, "Not for this action.")
+             end)
     end
 
     test "transform_flow can append extra_tools and forward req_llm_opts into tool loops" do
@@ -834,6 +1146,141 @@ defmodule AshAi.Actions.PromptTest do
 
       assert_receive {:map_schema, schema}
       assert schema["properties"]["result"] in [%{"type" => "object"}, %{type: :object}]
+    end
+  end
+
+  describe "response_schema" do
+    test "a function builds the schema from the input for :term returns" do
+      result =
+        TestResource
+        |> Ash.ActionInput.for_action(:extract_term, %{fields: ["title", "tags"]})
+        |> Ash.run_action!()
+
+      assert result == %{"title" => "Hello", "tags" => ["a"]}
+
+      assert_receive {:dynamic_schema, schema}
+
+      assert schema == %{
+               "type" => "object",
+               "properties" => %{
+                 "result" => %{
+                   "type" => "object",
+                   "properties" => %{
+                     "title" => %{"type" => "string"},
+                     "tags" => %{"type" => "string"}
+                   },
+                   "required" => ["title", "tags"]
+                 }
+               },
+               "required" => ["result"],
+               "additionalProperties" => false
+             }
+    end
+
+    test "a static schema is allowed for unconstrained :map returns and honors allow_nil?" do
+      assert %{"title" => "Hello"} =
+               TestResource
+               |> Ash.ActionInput.for_action(:extract_map_static, %{})
+               |> Ash.run_action!()
+
+      assert_receive {:dynamic_schema, schema}
+
+      assert schema["properties"]["result"] == %{
+               "anyOf" => [
+                 %{"type" => "null"},
+                 %{"type" => "object", "properties" => %{"title" => %{"type" => "string"}}}
+               ]
+             }
+    end
+
+    test "works with AshAi.Actions.Result wrapping :term" do
+      assert %AshAi.Actions.Result{result: %{"title" => "Hello"}} =
+               TestResource
+               |> Ash.ActionInput.for_action(:extract_wrapped_term, %{})
+               |> Ash.run_action!()
+
+      assert_receive {:dynamic_schema, schema}
+      assert schema["properties"]["result"] == %{"type" => "object"}
+    end
+
+    test "an error from the function is returned without calling the model" do
+      assert {:error, error} =
+               TestResource
+               |> Ash.ActionInput.for_action(:extract_schema_error, %{})
+               |> Ash.run_action()
+
+      assert Exception.message(error) =~ "no schema for you"
+      refute_received {:dynamic_schema, _}
+    end
+
+    test "a non-map schema is an error" do
+      assert {:error, error} =
+               TestResource
+               |> Ash.ActionInput.for_action(:extract_invalid_schema, %{})
+               |> Ash.run_action()
+
+      assert Exception.message(error) =~ "must be a JSON Schema map"
+      refute_received {:dynamic_schema, _}
+    end
+
+    test "is rejected for return types other than :term or an unconstrained :map" do
+      for action <- [:extract_string_with_schema, :extract_constrained_map_with_schema] do
+        assert {:error, error} =
+                 TestResource
+                 |> Ash.ActionInput.for_action(action, %{})
+                 |> Ash.run_action()
+
+        assert Exception.message(error) =~ "`response_schema` requires the action to return"
+      end
+
+      refute_received {:dynamic_schema, _}
+    end
+  end
+
+  describe "cast_response" do
+    test "turns the response into a non-map return type" do
+      assert "Hello" ==
+               TestResource
+               |> Ash.ActionInput.for_action(:extract_string_with_cast, %{})
+               |> Ash.run_action!()
+
+      assert_receive {:dynamic_schema, schema}
+      assert schema["properties"]["result"] == %{"type" => "object"}
+    end
+
+    test "receives the input and its output is cast to the constrained return type" do
+      assert %{title: "Re:Hello", tag_count: 1} ==
+               TestResource
+               |> Ash.ActionInput.for_action(:extract_constrained_map_with_cast, %{prefix: "Re:"})
+               |> Ash.run_action!()
+    end
+
+    test "an error from cast_response is returned" do
+      assert {:error, error} =
+               TestResource
+               |> Ash.ActionInput.for_action(:extract_cast_error, %{})
+               |> Ash.run_action()
+
+      assert Exception.message(error) =~ "could not cast"
+    end
+
+    test "output that doesn't cast into the return type is an error" do
+      assert {:error, error} =
+               TestResource
+               |> Ash.ActionInput.for_action(:extract_cast_wrong_type, %{})
+               |> Ash.run_action()
+
+      assert Exception.message(error) =~ "Failed to cast LLM response"
+    end
+
+    test "response_schema still requires a return type" do
+      assert {:error, error} =
+               TestResource
+               |> Ash.ActionInput.for_action(:extract_without_return_with_schema, %{})
+               |> Ash.run_action()
+
+      assert Exception.message(error) =~ "requires the action to declare a return type"
+      refute_received {:dynamic_schema, _}
     end
   end
 

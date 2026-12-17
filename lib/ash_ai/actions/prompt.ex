@@ -71,7 +71,82 @@ if Code.ensure_loaded?(ReqLLM) do
     - `:tools` - `false`, `true`, or a list of tool names to allow tool-calling in the action.
     - `:extra_tools` - Additional arbitrary `ReqLLM.Tool`s to expose during tool-calling.
     - `:max_iterations` - Maximum tool-loop iterations. Defaults to `:infinity` for prompt actions.
+    - `:approve_tool_call` - Decides each tool call before it runs, as in `AshAi.ToolLoop`:
+      return `:ok` or `{:deny, reason}` (a prompt action can't wait for approval, so `:ask`
+      is treated as a denial). Lets actions share one set of tools, and so one cached
+      prompt prefix, while each allows only some of them.
     - `:verbose?` - When true, logs tool-loop lifecycle events with `Logger.debug/1`.
+    - `:response_schema` - A JSON Schema for the result, or a function returning one. See below.
+    - `:schema_in_loop` - When tools are used, ask for the result's format on every
+      request of the tool loop, so its last message is the result. Anthropic only for now;
+      see below.
+    - `:cast_response` - A function turning the model's response into the return type. See below.
+
+    ## Dynamic response schemas
+
+    By default the structured output schema is derived from the action's return type.
+    When the shape of the result depends on the input, return `:term` (or a `:map`
+    without `fields` constraints) and provide `:response_schema`. It is either a JSON
+    Schema map or a function (`fn input, context -> schema end`, also arity 1 or 0)
+    returning a schema, `{:ok, schema}`, or `{:error, error}`.
+
+    The schema describes the result value itself; it is wrapped in the same
+    `{"result": ...}` envelope used for derived schemas, including `null` when the
+    action has `allow_nil? true`. The model's output is returned as decoded JSON,
+    with string keys.
+
+    For any other return type, also provide `:cast_response`: a function
+    (`fn response, input, context -> value end`, also arity 2 or 1) that turns the
+    decoded `result` value into the return type. It may return the value,
+    `{:ok, value}`, or `{:error, error}`. Its output is still cast to the return type
+    and checked against its constraints. When the action has `allow_nil? true` it is
+    also called with `nil`.
+
+    ```elixir
+    action :extract, MyApp.Extraction do
+      argument :fields, {:array, :string}, allow_nil?: false
+
+      run prompt("openai:gpt-4o",
+        response_schema: fn input, _context -> MyApp.Extraction.schema_for(input.arguments.fields) end,
+        cast_response: fn response, input, _context ->
+          MyApp.Extraction.from_response(response, input.arguments.fields)
+        end
+      )
+    end
+    ```
+
+    ```elixir
+    action :extract, :map do
+      argument :text, :string, allow_nil?: false
+      argument :fields, {:array, :string}, allow_nil?: false
+
+      run prompt("openai:gpt-4o",
+        prompt: {"Extract the requested fields.", "<%= @input.arguments.text %>"},
+        response_schema: fn input, _context ->
+          %{
+            "type" => "object",
+            "properties" => Map.new(input.arguments.fields, &{&1, %{"type" => "string"}}),
+            "required" => input.arguments.fields,
+            "additionalProperties" => false
+          }
+        end
+      )
+    end
+    ```
+
+    ## The result's format in the tool loop
+
+    By default, a prompt action that uses tools runs its tool loop, then asks for the
+    result in a separate structured-output request. That request changes the output
+    format, which Anthropic's prompt cache treats as a new prompt, so the whole
+    conversation is sent again at full price, and the model answers twice.
+
+    With `schema_in_loop: true` on an Anthropic model, every request of the loop asks
+    for the result's format (`output_config.format`). The model calls tools as usual and
+    its last message is the result, so there is no further request and the cache holds
+    throughout. It writes nothing but the result: text between tool calls is left out.
+    If the last message isn't the result (or the model isn't Anthropic's), the result is
+    asked for as usual.
 
     ## Model metadata
 
@@ -140,24 +215,28 @@ if Code.ensure_loaded?(ReqLLM) do
       model = resolve_model_spec(opts[:model], input, context)
       action = input.action
       {returns, constraints} = AshAi.Actions.Result.unwrap(action.returns, action.constraints)
-      schema = build_json_schema(action.allow_nil?, returns, constraints)
 
       req_llm_module = Keyword.get(opts, :req_llm, ReqLLM)
       req_llm_opts = Keyword.get(opts, :req_llm_opts, [])
 
-      with {:ok, initial_context} <- build_context(input, opts, context),
+      with {:ok, schema} <-
+             build_json_schema(action.allow_nil?, returns, constraints, input, opts, context),
+           {:ok, initial_context} <- build_context(input, opts, context),
            flow_state =
              build_flow_state(initial_context, model, req_llm_module, req_llm_opts, context, opts),
            {:ok, flow_state} <- apply_flow_customizations(flow_state, context, opts),
-           {:ok, final_context, loop_usage} <- maybe_run_tools(flow_state, input, opts),
+           {:ok, final_context, loop_usage, answer} <-
+             maybe_run_tools(flow_state, schema, input, opts),
            {:ok, generated} <-
-             flow_state.req_llm.generate_object(
-               flow_state.model,
-               final_context,
-               schema,
-               flow_state.req_llm_opts
-             ),
-           {:ok, result, response} <- extract_generated(generated) do
+             answer ||
+               flow_state.req_llm.generate_object(
+                 flow_state.model,
+                 final_context,
+                 schema,
+                 flow_state.req_llm_opts
+               ),
+           {:ok, result, response} <- extract_generated(generated),
+           {:ok, result} <- apply_cast_response(unwrap_result(result), input, opts, context) do
         # `cast_result/3` returns a bare `:ok` for actions without a return type.
         with {:ok, value} <- cast_result(result, returns, constraints) do
           wrap_result(value, response, loop_usage, action)
@@ -291,14 +370,23 @@ if Code.ensure_loaded?(ReqLLM) do
       )
     end
 
-    defp maybe_run_tools(flow_state, input, opts) do
+    defp maybe_run_tools(flow_state, schema, input, opts) do
       if should_run_tool_loop?(flow_state) do
-        case prompt_loop_opts(flow_state.tool_selection, input, flow_state, opts) do
+        {schema_in_loop?, loop_state} = maybe_put_schema_in_loop(flow_state, schema, opts)
+
+        case prompt_loop_opts(loop_state.tool_selection, input, loop_state, opts) do
           {:ok, loop_opts} ->
-            case AshAi.ToolLoop.run(flow_state.messages, loop_opts) do
-              {:ok, %AshAi.ToolLoop.Result{messages: messages, usage: usage}} ->
-                messages = ask_for_result(messages)
-                {:ok, ReqLLM.Context.new(messages), usage || %{}}
+            case AshAi.ToolLoop.run(loop_state.messages, loop_opts) do
+              {:ok, %AshAi.ToolLoop.Result{messages: messages, usage: usage} = result} ->
+                case schema_in_loop? && result_from_loop(result) do
+                  {:ok, object} ->
+                    answer = %{object: object, model: model_id(flow_state.model), usage: nil}
+                    {:ok, ReqLLM.Context.new(messages), usage || %{}, {:ok, answer}}
+
+                  _ ->
+                    messages = ask_for_result(messages)
+                    {:ok, ReqLLM.Context.new(messages), usage || %{}, nil}
+                end
 
               {:error, reason} ->
                 if flow_state.verbose? do
@@ -317,7 +405,100 @@ if Code.ensure_loaded?(ReqLLM) do
             {:error, error}
         end
       else
-        {:ok, ReqLLM.Context.new(flow_state.messages), %{}}
+        {:ok, ReqLLM.Context.new(flow_state.messages), %{}, nil}
+      end
+    end
+
+    # `schema_in_loop: true`: each loop request asks for the result's format, so the
+    # loop's last message is the result. Anthropic's `output_config.format` only; other
+    # providers keep the separate request.
+    defp maybe_put_schema_in_loop(flow_state, schema, opts) do
+      if Keyword.get(opts, :schema_in_loop, false) and provider(flow_state.model) == :anthropic do
+        format = %{type: "json_schema", schema: anthropic_schema(schema)}
+
+        req_llm_opts =
+          Keyword.update(
+            flow_state.req_llm_opts,
+            :provider_options,
+            [output_config: %{format: format}],
+            fn provider_opts ->
+              Keyword.update(
+                provider_opts,
+                :output_config,
+                %{format: format},
+                &Map.put(&1, :format, format)
+              )
+            end
+          )
+
+        {true, %{flow_state | req_llm_opts: req_llm_opts}}
+      else
+        {false, flow_state}
+      end
+    end
+
+    # The loop's last message, when it's the result.
+    defp result_from_loop(%AshAi.ToolLoop.Result{status: :complete, final_text: text})
+         when is_binary(text) do
+      case Jason.decode(text) do
+        {:ok, %{"result" => _} = object} -> {:ok, object}
+        _ -> :error
+      end
+    end
+
+    defp result_from_loop(_result), do: :error
+
+    # What Anthropic's structured outputs accept, as ReqLLM sends for `generate_object`:
+    # no numeric or length constraints, and every object property required.
+    defp anthropic_schema(%{} = schema) do
+      schema
+      |> Map.drop(["minimum", "maximum", "minLength", "maxLength", "minItems", "maxItems"])
+      |> Map.new(fn
+        {"properties", props} when is_map(props) ->
+          {"properties", Map.new(props, fn {k, v} -> {k, anthropic_schema(v)} end)}
+
+        {k, v} when is_map(v) ->
+          {k, anthropic_schema(v)}
+
+        {k, v} when is_list(v) ->
+          {k, Enum.map(v, &anthropic_schema/1)}
+
+        {k, v} ->
+          {k, v}
+      end)
+      |> require_all_properties()
+    end
+
+    defp anthropic_schema(value), do: value
+
+    defp require_all_properties(%{"type" => "object", "properties" => props} = schema),
+      do: Map.merge(schema, %{"required" => Map.keys(props), "additionalProperties" => false})
+
+    defp require_all_properties(schema), do: schema
+
+    defp provider(model) do
+      case ReqLLM.model(model) do
+        {:ok, %{provider: provider}} -> provider
+        _ -> nil
+      end
+    end
+
+    # Nothing waits for approval in a prompt action.
+    defp approve_tool_call(nil), do: nil
+
+    defp approve_tool_call(approve) when is_function(approve, 2) do
+      fn call, context ->
+        case approve.(call, context) do
+          :ask -> {:deny, "Not allowed here."}
+          decision -> decision
+        end
+      end
+    end
+
+    defp model_id(model) do
+      case ReqLLM.model(model) do
+        {:ok, %{id: id}} -> id
+        _ -> nil
       end
     end
 
@@ -386,6 +567,7 @@ if Code.ensure_loaded?(ReqLLM) do
           tools: tool_selection,
           extra_tools: flow_state.extra_tools
         ]
+        |> maybe_put_option(:approve_tool_call, approve_tool_call(opts[:approve_tool_call]))
         |> maybe_put_option(
           :on_tool_start,
           compose_callbacks(
@@ -441,39 +623,168 @@ if Code.ensure_loaded?(ReqLLM) do
       tool_selection == true or (is_list(tool_selection) and tool_selection != [])
     end
 
-    defp build_json_schema(allow_nil?, returns, constraints) do
-      if returns do
-        inner_schema = return_inner_schema(%{returns: returns, constraints: constraints})
+    defp build_json_schema(allow_nil?, returns, constraints, input, opts, context) do
+      with {:ok, inner_schema} <-
+             result_inner_schema(
+               returns,
+               constraints,
+               opts[:response_schema],
+               input,
+               opts,
+               context
+             ) do
+        schema = wrap_result_schema(allow_nil?, inner_schema)
 
-        result_schema =
-          if allow_nil? do
-            %{"anyOf" => [%{"type" => "null"}, inner_schema]}
+        # A `response_schema` is used as given
+        defs =
+          if opts[:response_schema] do
+            %{}
           else
-            inner_schema
+            AshAi.OpenApi.json_schema_defs([%{type: returns, constraints: constraints}], nil)
           end
 
-        %{
-          "type" => "object",
-          "properties" => %{
-            "result" => result_schema
-          },
-          "required" => ["result"],
-          "additionalProperties" => false
-        }
-        # The return type's schema has atom keys, but providers post-process the
-        # schema by string key (e.g. stripping unsupported `minimum`/`maximum`).
+        if defs == %{} do
+          {:ok, schema}
+        else
+          {:ok, Map.put(schema, "$defs", defs)}
+        end
+      end
+    end
+
+    defp wrap_result_schema(_allow_nil?, nil) do
+      %{
+        "type" => "object",
+        "properties" => %{
+          "result" => %{"type" => "null"}
+        },
+        "required" => ["result"],
+        "additionalProperties" => false
+      }
+    end
+
+    defp wrap_result_schema(allow_nil?, inner_schema) do
+      result_schema =
+        if allow_nil? do
+          %{"anyOf" => [%{"type" => "null"}, inner_schema]}
+        else
+          inner_schema
+        end
+
+      %{
+        "type" => "object",
+        "properties" => %{
+          "result" => result_schema
+        },
+        "required" => ["result"],
+        "additionalProperties" => false
+      }
+      # The return type's schema has atom keys, but providers post-process the
+      # schema by string key (e.g. stripping unsupported `minimum`/`maximum`).
+      |> Jason.encode!()
+      |> Jason.decode!()
+    end
+
+    defp result_inner_schema(nil, _constraints, nil, _input, _opts, _context), do: {:ok, nil}
+
+    defp result_inner_schema(returns, constraints, nil, _input, opts, _context) do
+      schema =
+        %{returns: returns, constraints: constraints}
+        |> return_inner_schema()
         |> Jason.encode!()
         |> Jason.decode!()
+
+      if Keyword.get(opts, :strict, true),
+        do: {:ok, AshAi.Tool.Schema.make_strict_schema(schema)},
+        else: {:ok, schema}
+    end
+
+    defp result_inner_schema(nil, _constraints, _response_schema, _input, _opts, _context) do
+      {:error,
+       Ash.Error.Unknown.UnknownError.exception(
+         error: "`response_schema` requires the action to declare a return type"
+       )}
+    end
+
+    defp result_inner_schema(returns, constraints, response_schema, input, opts, context) do
+      if opts[:cast_response] || dynamic_schema_return?(returns, constraints) do
+        resolve_response_schema(response_schema, input, context)
       else
-        %{
-          "type" => "object",
-          "properties" => %{
-            "result" => %{"type" => "null"}
-          },
-          "required" => ["result"],
-          "additionalProperties" => false
-        }
+        {:error,
+         Ash.Error.Unknown.UnknownError.exception(
+           error: """
+           `response_schema` requires the action to return `:term` or a `:map` without `fields` constraints,
+           unless `cast_response` is provided to turn the response into the return type.
+           Got: #{inspect(returns)} with constraints #{inspect(constraints)}
+           """
+         )}
       end
+    end
+
+    # Without `cast_response`, the model's output is cast straight into the return
+    # type, so a custom schema is limited to return types that accept any shape.
+    defp dynamic_schema_return?(returns, constraints) do
+      case Ash.Type.get_type(returns) do
+        Ash.Type.Term -> true
+        Ash.Type.Map -> unconstrained_map_return?(constraints)
+        _ -> false
+      end
+    end
+
+    defp resolve_response_schema(response_schema, input, context)
+         when is_function(response_schema, 2) do
+      normalize_response_schema(response_schema.(input, context))
+    end
+
+    defp resolve_response_schema(response_schema, input, _context)
+         when is_function(response_schema, 1) do
+      normalize_response_schema(response_schema.(input))
+    end
+
+    defp resolve_response_schema(response_schema, _input, _context)
+         when is_function(response_schema, 0) do
+      normalize_response_schema(response_schema.())
+    end
+
+    defp resolve_response_schema(response_schema, _input, _context) do
+      normalize_response_schema(response_schema)
+    end
+
+    defp apply_cast_response(result, input, opts, context) do
+      case opts[:cast_response] do
+        nil ->
+          {:ok, result}
+
+        fun when is_function(fun, 3) ->
+          normalize_cast_response(fun.(result, input, context))
+
+        fun when is_function(fun, 2) ->
+          normalize_cast_response(fun.(result, input))
+
+        fun when is_function(fun, 1) ->
+          normalize_cast_response(fun.(result))
+
+        other ->
+          {:error,
+           Ash.Error.Unknown.UnknownError.exception(
+             error:
+               "`cast_response` must be a function of arity 1, 2, or 3, got: #{inspect(other)}"
+           )}
+      end
+    end
+
+    defp normalize_cast_response({:ok, value}), do: {:ok, value}
+    defp normalize_cast_response({:error, error}), do: {:error, error}
+    defp normalize_cast_response(value), do: {:ok, value}
+
+    defp normalize_response_schema({:ok, schema}), do: normalize_response_schema(schema)
+    defp normalize_response_schema({:error, error}), do: {:error, error}
+    defp normalize_response_schema(schema) when is_map(schema), do: {:ok, schema}
+
+    defp normalize_response_schema(other) do
+      {:error,
+       Ash.Error.Unknown.UnknownError.exception(
+         error: "`response_schema` must be a JSON Schema map, got: #{inspect(other)}"
+       )}
     end
 
     defp return_inner_schema(%{returns: :map} = action) do
@@ -535,7 +846,7 @@ if Code.ensure_loaded?(ReqLLM) do
     defp maybe_put_option(opts, key, value), do: Keyword.put(opts, key, value)
 
     defp cast_result(result, nil, _constraints) do
-      case unwrap_result(result) do
+      case result do
         nil ->
           :ok
 
@@ -545,9 +856,7 @@ if Code.ensure_loaded?(ReqLLM) do
     end
 
     defp cast_result(result, returns, constraints) do
-      value = unwrap_result(result)
-
-      with {:ok, value} <- Ash.Type.cast_input(returns, value, constraints),
+      with {:ok, value} <- Ash.Type.cast_input(returns, result, constraints),
            {:ok, value} <- Ash.Type.apply_constraints(returns, value, constraints) do
         {:ok, value}
       else

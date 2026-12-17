@@ -52,6 +52,10 @@ tool :update_artist, Artist, :update, identity: :id, load: [:albums]
 ```
 
 ```
+tool :update_artist, Artist, :update, read_action: :read_in_scope
+```
+
+```
 tool :delete_artist, Artist, :destroy, title: "Delete artist", annotations: [destructive_hint: true, idempotent_hint: true]
 ```
 
@@ -111,6 +115,7 @@ tool :artist_chart, Artist, :read, ui: :artist_chart, result_meta: &MyAppWeb.Mcp
 | [`async`](#tools-tool-async){: #tools-tool-async } | `boolean` | `true` |  |
 | [`description`](#tools-tool-description){: #tools-tool-description } | `String.t` |  | A description for the tool. Defaults to the action's description. |
 | [`identity`](#tools-tool-identity){: #tools-tool-identity } | `atom` |  | The identity to use for update/destroy actions. Defaults to the primary key. Set to `false` to disable entirely. |
+| [`read_action`](#tools-tool-read_action){: #tools-tool-read_action } | `atom` |  | For update/destroy actions, the read action used to find the record. Its filters, preparations and policies apply to the lookup, so a record it cannot see is reported as not found. Defaults to the action's `atomic_upgrade_with`, or the primary read action. |
 | [`get_by`](#tools-tool-get_by){: #tools-tool-get_by } | `atom \| list(atom)` |  | For read actions, a field or list of fields used to fetch a single record. The fields must be filterable attributes, calculations or aggregates. |
 | [`title`](#tools-tool-title){: #tools-tool-title } | `String.t` |  | A short, human-readable name for the tool (MCP `title`). Clients show it instead of the tool's identifier, for example in a confirmation prompt. |
 | [`annotations`](#tools-tool-annotations){: #tools-tool-annotations } | `keyword` | `[]` | MCP tool annotations: an optional `title` and the hints a client uses to decide whether to ask the person before a call and how to present the tool. The MCP specification treats the hints as untrusted, not as security guarantees. Only what you set is sent, so the client applies its own defaults to the rest. |
@@ -136,7 +141,7 @@ An argument to be passed to the tool.
 | Name | Type | Default | Docs |
 |------|------|---------|------|
 | [`name`](#tools-tool-argument-name){: #tools-tool-argument-name .spark-required} | `atom` |  | The name of the argument. |
-| [`type`](#tools-tool-argument-type){: #tools-tool-argument-type .spark-required} | `any` |  | The Ash type of the argument (e.g., :string, :date, :integer). |
+| [`type`](#tools-tool-argument-type){: #tools-tool-argument-type .spark-required} | `module` |  | The Ash type of the argument (e.g., :string, :date, :integer). |
 ### Options
 
 | Name | Type | Default | Docs |
@@ -200,7 +205,7 @@ Target: `AshAi.Tool`
 
 | Name | Type | Default | Docs |
 |------|------|---------|------|
-| [`text`](#vectorize-full_text-text){: #vectorize-full_text-text .spark-required} | `(any -> any)` |  | A function or expr that takes a list of records and computes a full text string that will be vectorized. If given an expr, use `atomic_ref` to refer to new values, as this is set as an atomic update. |
+| [`text`](#vectorize-full_text-text){: #vectorize-full_text-text .spark-required} | `(any -> any) \| atom` |  | A function or the name of a calculation whose value will be vectorized |
 | [`name`](#vectorize-full_text-name){: #vectorize-full_text-name } | `atom` | `:full_text_vector` | The name of the attribute to store the text vector in |
 | [`used_attributes`](#vectorize-full_text-used_attributes){: #vectorize-full_text-used_attributes } | `list(atom)` |  | If set, a vector is only regenerated when these attributes are changed |
 
