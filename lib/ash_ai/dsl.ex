@@ -121,6 +121,17 @@ defmodule AshAi.Dsl do
       relationships, e.g. `load: [:title, category: [:name]]`.
       """
     ],
+    max_page_bytes: [
+      type: :pos_integer,
+      doc: """
+      For read tools whose action is paginated, the most bytes of encoded JSON a page's records may
+      run to. A page that would pass it ends early, with `has_more` set and a cursor (or
+      `next_offset`) that picks up at the first record it left out, so a client is never handed a
+      result too large to read and nothing is skipped. A page always carries at least one record.
+
+      Defaults to `config :ash_ai, :max_page_bytes`, else 60,000.
+      """
+    ],
     select: [
       type: {:list, :atom},
       doc: """
